@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HH1 AI Job Accelerator
 // @namespace    mikail.hh1.ai
-// @version      2.0.1
+// @version      2.0.2
 // @description  AI-оценка вакансий, фильтрация, персональные письма, быстрый отклик, история и красные флаги
 // @match        https://hh1.az/*
 // @grant        GM_xmlhttpRequest
@@ -138,7 +138,7 @@ Seopa Ltd:
         return records[id];
     }
 
-    function apiRequest({ method = 'GET', url, headers = {}, data, timeout = 90000 }) {
+    function apiRequest({ method = 'GET', url, headers = {}, data, timeout = 90000, service = '' }) {
         return new Promise((resolve, reject) => {
             GM_xmlhttpRequest({
                 method,
@@ -150,13 +150,25 @@ Seopa Ltd:
                     let body = response.responseText;
                     try { body = JSON.parse(body); } catch {}
                     if (response.status < 200 || response.status >= 300) {
-                        reject(new Error(body?.error?.message || body?.description || body?.message || `HTTP ${response.status}`));
+                        const source = service || (url.includes('api.hh.ru') ? 'HH API' : url.includes('opencode.ai') ? 'OpenCode Go' : 'API');
+                        const details = [
+                            body?.error?.message,
+                            body?.description,
+                            body?.message,
+                            Array.isArray(body?.errors)
+                                ? body.errors.map(item => item?.value || item?.reason || item?.type).filter(Boolean).join(', ')
+                                : ''
+                        ].find(Boolean);
+                        const hint = response.status === 403 && source === 'OpenCode Go'
+                            ? ' Проверьте активную подписку Go и заново сохраните API-ключ.'
+                            : '';
+                        reject(new Error(`${source}: HTTP ${response.status}${details ? ` — ${details}` : ''}.${hint}`));
                         return;
                     }
                     resolve(body);
                 },
-                onerror() { reject(new Error('Сетевая ошибка')); },
-                ontimeout() { reject(new Error('Превышено время ожидания')); }
+                onerror() { reject(new Error(`${service || 'API'}: сетевая ошибка`)); },
+                ontimeout() { reject(new Error(`${service || 'API'}: превышено время ожидания`)); }
             });
         });
     }
@@ -165,15 +177,36 @@ Seopa Ltd:
         try {
             const data = await apiRequest({
                 url: `https://api.hh.ru/vacancies/${id}`,
-                headers: { 'HH-User-Agent': 'HH1AIJobAccelerator/2.0' }
+                headers: { 'HH-User-Agent': 'HH1AIJobAccelerator/2.0 (hose1021@users.noreply.github.com)' },
+                service: 'HH API'
             });
             return normalizeApiVacancy(data);
-        } catch (error) {
+        } catch (apiError) {
             if (isVacancyPage() && currentVacancyId() === id) {
-                return extractVacancyFromDom();
+                const vacancy = extractVacancyFromDom();
+                if (vacancy.title && vacancy.description) return vacancy;
             }
-            throw error;
+
+            try {
+                return await fetchVacancyFromPage(id);
+            } catch (pageError) {
+                throw new Error(`${apiError.message} Резервное чтение hh1.az: ${pageError.message}`);
+            }
         }
+    }
+
+    async function fetchVacancyFromPage(id) {
+        const html = await apiRequest({
+            url: `https://hh1.az/vacancy/${id}`,
+            headers: { Accept: 'text/html' },
+            service: 'hh1.az'
+        });
+        const root = new DOMParser().parseFromString(String(html), 'text/html');
+        const vacancy = extractVacancyFromRoot(root, id, `https://hh1.az/vacancy/${id}`);
+        if (!vacancy.title || !vacancy.description) {
+            throw new Error('страница не содержит название или описание вакансии');
+        }
+        return vacancy;
     }
 
     function htmlToText(html) {
@@ -214,18 +247,22 @@ Seopa Ltd:
     }
 
     function extractVacancyFromDom() {
+        return extractVacancyFromRoot(document, currentVacancyId(), location.href);
+    }
+
+    function extractVacancyFromRoot(root, id, url) {
         return {
-            id: currentVacancyId(),
-            url: location.href,
-            title: firstText(['[data-qa="vacancy-title"]', 'h1']),
-            company: firstText(['[data-qa="vacancy-company-name"]']),
-            area: firstText(['[data-qa="vacancy-view-location"]', '[data-qa="vacancy-view-raw-address"]']),
+            id: String(id),
+            url,
+            title: firstText(['[data-qa="vacancy-title"]', 'h1'], root),
+            company: firstText(['[data-qa="vacancy-company-name"]'], root),
+            area: firstText(['[data-qa="vacancy-view-location"]', '[data-qa="vacancy-view-raw-address"]'], root),
             schedule: '',
             employment: '',
-            experience: firstText(['[data-qa="vacancy-experience"]']),
-            salary: firstText(['[data-qa="vacancy-salary"]']),
-            description: firstText(['[data-qa="vacancy-description"]', '.vacancy-description']),
-            keySkills: qsa('[data-qa="skills-element"]').map(el => el.textContent.trim())
+            experience: firstText(['[data-qa="vacancy-experience"]'], root),
+            salary: firstText(['[data-qa="vacancy-salary"]'], root),
+            description: firstText(['[data-qa="vacancy-description"]', '.vacancy-description'], root),
+            keySkills: qsa('[data-qa="skills-element"]', root).map(el => el.textContent.trim())
         };
     }
 
@@ -262,6 +299,7 @@ Seopa Ltd:
                 Authorization: `Bearer ${apiKey}`,
                 'Content-Type': 'application/json'
             },
+            service: 'OpenCode Go',
             data: JSON.stringify({
                 model: CONFIG.model,
                 messages: [
@@ -453,7 +491,7 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
         async function worker() {
             while (index < items.length) {
                 const item = items[index++];
-                try { await analyzeSearchCard(item); }
+                try { await analyzeSearchCard(item, true); }
                 catch (error) { renderCardError(item, error); }
             }
         }
@@ -464,9 +502,9 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
         notify(`Обработано вакансий: ${items.length}`);
     }
 
-    async function analyzeSearchCard(item) {
+    async function analyzeSearchCard(item, force = false) {
         const existing = getRecord(item.id);
-        if (existing?.analysis?.score !== undefined) {
+        if (!force && existing?.analysis?.score !== undefined) {
             renderCardResult(item, existing.analysis);
             return;
         }
