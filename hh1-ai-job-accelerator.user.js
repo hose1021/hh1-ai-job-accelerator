@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HH1 AI Job Accelerator
 // @namespace    mikail.hh1.ai
-// @version      2.3.0
+// @version      2.3.1
 // @description  AI-оценка вакансий, фильтрация, персональные письма, быстрый отклик, история и красные флаги
 // @match        https://*.hh1.az/*
 // @grant        GM_xmlhttpRequest
@@ -114,7 +114,7 @@ Seopa Ltd:
     }
 
     function isConversationPage() {
-        return /^\/applicant\/conversations\/\d+/.test(location.pathname);
+        return /^\/chat\/\d+/.test(location.pathname);
     }
 
     function getSettings() {
