@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HH1 AI Job Accelerator
 // @namespace    mikail.hh1.ai
-// @version      2.0.3
+// @version      2.1.0
 // @description  AI-оценка вакансий, фильтрация, персональные письма, быстрый отклик, история и красные флаги
 // @match        https://hh1.az/*
 // @grant        GM_xmlhttpRequest
@@ -85,6 +85,8 @@ Seopa Ltd:
         { regex: /(зарплат|salary).{0,60}(по итогам|договор|не указ)/i, label: 'Неясная зарплата' }
     ];
 
+    const QUICK_SKIP_PATTERNS = HARD_RED_FLAGS.slice(0, 3);
+
     const qs = (selector, root = document) => root.querySelector(selector);
     const qsa = (selector, root = document) => Array.from(root.querySelectorAll(selector));
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -138,38 +140,68 @@ Seopa Ltd:
         return records[id];
     }
 
-    function apiRequest({ method = 'GET', url, headers = {}, data, timeout = 90000, service = '' }) {
+    const RETRYABLE_STATUS = [408, 429, 500, 502, 503, 504];
+
+    function retryDelayMs(base, attempt, response) {
+        const retryAfter = response?.getResponseHeader?.('Retry-After');
+        if (retryAfter && !Number.isNaN(Number(retryAfter))) {
+            return Math.max(0, Number(retryAfter)) * 1000;
+        }
+        return base * Math.pow(2, attempt) + Math.random() * 250;
+    }
+
+    function apiRequest({ method = 'GET', url, headers = {}, data, timeout = 90000, service = '', retries = 2 }) {
         return new Promise((resolve, reject) => {
-            GM_xmlhttpRequest({
-                method,
-                url,
-                headers,
-                data,
-                timeout,
-                onload(response) {
-                    let body = response.responseText;
-                    try { body = JSON.parse(body); } catch {}
-                    if (response.status < 200 || response.status >= 300) {
-                        const source = service || (url.includes('api.hh.ru') ? 'HH API' : url.includes('opencode.ai') ? 'OpenCode Go' : 'API');
-                        const details = [
-                            body?.error?.message,
-                            body?.description,
-                            body?.message,
-                            Array.isArray(body?.errors)
-                                ? body.errors.map(item => item?.value || item?.reason || item?.type).filter(Boolean).join(', ')
-                                : ''
-                        ].find(Boolean);
-                        const hint = response.status === 403 && source === 'OpenCode Go'
-                            ? ' Проверьте активную подписку Go и заново сохраните API-ключ.'
-                            : '';
-                        reject(new Error(`${source}: HTTP ${response.status}${details ? ` — ${details}` : ''}.${hint}`));
-                        return;
+            function attempt(remaining) {
+                GM_xmlhttpRequest({
+                    method,
+                    url,
+                    headers,
+                    data,
+                    timeout,
+                    onload(response) {
+                        let body = response.responseText;
+                        try { body = JSON.parse(body); } catch {}
+                        if (response.status < 200 || response.status >= 300) {
+                            const source = service || (url.includes('api.hh.ru') ? 'HH API' : url.includes('opencode.ai') ? 'OpenCode Go' : 'API');
+                            const details = [
+                                body?.error?.message,
+                                body?.description,
+                                body?.message,
+                                Array.isArray(body?.errors)
+                                    ? body.errors.map(item => item?.value || item?.reason || item?.type).filter(Boolean).join(', ')
+                                    : ''
+                            ].find(Boolean);
+                            const hint = response.status === 403 && source === 'OpenCode Go'
+                                ? ' Проверьте активную подписку Go и заново сохраните API-ключ.'
+                                : '';
+                            if (remaining > 0 && RETRYABLE_STATUS.includes(response.status)) {
+                                const delay = retryDelayMs(900, retries - remaining, response);
+                                setTimeout(() => attempt(remaining - 1), delay);
+                                return;
+                            }
+                            reject(new Error(`${source}: HTTP ${response.status}${details ? ` — ${details}` : ''}.${hint}`));
+                            return;
+                        }
+                        resolve(body);
+                    },
+                    onerror() {
+                        if (remaining > 0) {
+                            setTimeout(() => attempt(remaining - 1), retryDelayMs(900, retries - remaining));
+                            return;
+                        }
+                        reject(new Error(`${service || 'API'}: сетевая ошибка`));
+                    },
+                    ontimeout() {
+                        if (remaining > 0) {
+                            setTimeout(() => attempt(remaining - 1), retryDelayMs(900, retries - remaining));
+                            return;
+                        }
+                        reject(new Error(`${service || 'API'}: превышено время ожидания`));
                     }
-                    resolve(body);
-                },
-                onerror() { reject(new Error(`${service || 'API'}: сетевая ошибка`)); },
-                ontimeout() { reject(new Error(`${service || 'API'}: превышено время ожидания`)); }
-            });
+                });
+            }
+            attempt(retries);
         });
     }
 
@@ -274,6 +306,21 @@ Seopa Ltd:
         };
     }
 
+    function quickSkipReasons(text) {
+        return QUICK_SKIP_PATTERNS.filter(x => x.regex.test(text)).map(x => x.label);
+    }
+
+    function cardText(item) {
+        return (item.card.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 1500);
+    }
+
+    function cardInfo(item) {
+        const title = qs('[data-qa="serp-item__title"]', item.card)?.textContent?.trim()
+            || item.link?.textContent?.trim() || item.id;
+        const company = qs('[data-qa="vacancy-serp__vacancy-employer"],.vacancy-serp__vacancy-employer', item.card)?.textContent?.trim() || '';
+        return { title, company };
+    }
+
     function determineTemplate(vacancy) {
         const text = `${vacancy.title} ${vacancy.description}`.toLowerCase();
         if (/fintech|bank|payment|бан|плат[её]ж/.test(text)) return 'fintech';
@@ -333,7 +380,12 @@ Seopa Ltd:
             throw new Error(`Модель не вернула финальный JSON-ответ.${finishReason} Повторите анализ.`);
         }
 
-        const result = JSON.parse(cleanJson(content));
+        let result;
+        try {
+            result = JSON.parse(cleanJson(content));
+        } catch (parseError) {
+            throw new Error(`Модель вернула невалидный JSON (${content.length} символов). Повторите анализ.`);
+        }
         result.template = template;
         result.redFlags = result.redFlags || [...flags.hard, ...flags.soft];
         return result;
@@ -487,51 +539,108 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
         }).filter(Boolean);
     }
 
+    let scanning = false;
+    let failedIds = [];
+    const pendingCards = new Set();
+
     async function scanSearchPage() {
+        if (scanning) return;
         const button = qs('#hh1-ai-scan');
-        const items = getSearchCards();
-        if (!items.length) {
-            notify('Карточки вакансий не найдены', true);
-            return;
+        if (!button) return;
+
+        let items;
+        if (failedIds.length) {
+            items = getSearchCards().filter(item => failedIds.includes(item.id));
+            if (!items.length) {
+                notify('Карточки с ошибками не найдены на странице', true);
+                return;
+            }
+        } else {
+            items = getSearchCards();
+            if (!items.length) {
+                notify('Карточки вакансий не найдены', true);
+                return;
+            }
         }
 
+        scanning = true;
         button.disabled = true;
-        button.textContent = 'AI анализирует…';
+        failedIds = [];
+
+        const total = items.length;
         let index = 0;
+        let done = 0;
+        const updateLabel = () => { button.textContent = `AI: ${done}/${total}`; };
+        updateLabel();
 
         async function worker() {
             while (index < items.length) {
                 const item = items[index++];
-                try { await analyzeSearchCard(item, true); }
-                catch (error) { renderCardError(item, error); }
+                try {
+                    await analyzeSearchCard(item, true);
+                } catch (error) {
+                    failedIds.push(item.id);
+                    renderCardError(item, error);
+                }
+                done++;
+                updateLabel();
             }
         }
 
         await Promise.all(Array.from({ length: Math.min(CONFIG.searchConcurrency, items.length) }, worker));
+        scanning = false;
         button.disabled = false;
-        button.textContent = 'AI: обновить оценки';
-        notify(`Обработано вакансий: ${items.length}`);
+        button.textContent = failedIds.length ? `Повторить ошибки (${failedIds.length})` : 'AI: обновить оценки';
+        notify(failedIds.length
+            ? `Готово: ${total - failedIds.length}/${total}. Ошибок: ${failedIds.length} — нажмите «Повторить ошибки».`
+            : `Обработано вакансий: ${total}`);
     }
 
     async function analyzeSearchCard(item, force = false) {
+        if (pendingCards.has(item.id)) return;
         const existing = getRecord(item.id);
         if (!force && existing?.analysis?.score !== undefined) {
             renderCardResult(item, existing.analysis);
             return;
         }
 
-        renderCardLoading(item);
-        const vacancy = await fetchVacancy(item.id);
-        const analysis = await analyzeVacancy(vacancy, 'card');
+        const quickFlags = quickSkipReasons(cardText(item));
+        if (quickFlags.length) {
+            const info = cardInfo(item);
+            const analysis = {
+                score: 0,
+                decision: 'skip',
+                summary: quickFlags.join(', '),
+                redFlags: quickFlags
+            };
+            saveRecord(item.id, {
+                vacancy: { id: item.id, url: item.link?.href || '', ...info },
+                analysis,
+                status: 'skipped',
+                analyzedAt: new Date().toISOString(),
+                skippedLocally: true
+            });
+            renderCardResult(item, analysis);
+            return;
+        }
 
-        saveRecord(item.id, {
-            vacancy,
-            analysis,
-            status: analysis.decision === 'skip' ? 'skipped' : 'analyzed',
-            analyzedAt: new Date().toISOString()
-        });
+        pendingCards.add(item.id);
+        try {
+            renderCardLoading(item);
+            const vacancy = await fetchVacancy(item.id);
+            const analysis = await analyzeVacancy(vacancy, 'card');
 
-        renderCardResult(item, analysis);
+            saveRecord(item.id, {
+                vacancy,
+                analysis,
+                status: analysis.decision === 'skip' ? 'skipped' : 'analyzed',
+                analyzedAt: new Date().toISOString()
+            });
+
+            renderCardResult(item, analysis);
+        } finally {
+            pendingCards.delete(item.id);
+        }
     }
 
     function badgeHost(card) {
@@ -632,6 +741,29 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
 
         try {
             const vacancy = await fetchVacancy(currentVacancyId());
+
+            const quickFlags = quickSkipReasons([vacancy.title, vacancy.area, vacancy.description].join('\n'));
+            if (quickFlags.length) {
+                const analysis = {
+                    score: 0,
+                    decision: 'skip',
+                    summary: `Скорее всего не подходит: ${quickFlags.join(', ')}`,
+                    strengths: [],
+                    gaps: [],
+                    redFlags: quickFlags
+                };
+                saveRecord(vacancy.id, {
+                    vacancy,
+                    analysis,
+                    status: 'skipped',
+                    analyzedAt: new Date().toISOString(),
+                    skippedLocally: true
+                });
+                renderFullResult(analysis);
+                setPanelStatus('Быстрый локальный анализ: пропуск.');
+                return;
+            }
+
             const analysis = await analyzeVacancy(vacancy, 'full');
             saveRecord(vacancy.id, {
                 vacancy,
