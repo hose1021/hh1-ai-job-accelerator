@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HH1 AI Job Accelerator
 // @namespace    mikail.hh1.ai
-// @version      2.1.1
+// @version      2.2.0
 // @description  AI-оценка вакансий, фильтрация, персональные письма, быстрый отклик, история и красные флаги
 // @match        https://*.hh1.az/*
 // @grant        GM_xmlhttpRequest
@@ -27,7 +27,8 @@
         storage: {
             apiKey: 'hh1_ai_api_key',
             records: 'hh1_ai_records',
-            settings: 'hh1_ai_settings'
+            settings: 'hh1_ai_settings',
+            profile: 'hh1_ai_profile'
         }
     };
 
@@ -106,6 +107,10 @@ Seopa Ltd:
 
     function isSearchPage() {
         return /\/search\/vacancy/.test(location.pathname) || /\/vacancies/.test(location.pathname);
+    }
+
+    function isResumePage() {
+        return /^\/resume\/[\w-]+/.test(location.pathname);
     }
 
     function getSettings() {
@@ -335,6 +340,71 @@ Seopa Ltd:
         return 'laravel';
     }
 
+    function getProfile() {
+        return GM_getValue(CONFIG.storage.profile, '') || PROFILE;
+    }
+
+    function extractResumeProfile() {
+        const text = el => el?.textContent?.replace(/\s+/g, ' ').trim() || '';
+        const collect = selectors => qsa(selectors).map(text).filter(Boolean);
+
+        const position = text(qs('[data-qa="resume-block-title-position"]'));
+        const salary = text(qs('[data-qa="resume-block-salary"]'));
+
+        const experience = qsa('[data-qa="resume-block-experience-item"]').map(item => {
+            const position = text(qs('[data-qa="resume-block-experience-position"]', item));
+            const company = text(qs('[data-qa="resume-block-experience-company"]', item));
+            const period = text(qs('[data-qa="resume-block-experience-period"]', item));
+            const description = text(qs('[data-qa="resume-block-experience-description"]', item));
+            return [company, period, position, description].filter(Boolean).join('\n  - ');
+        }).filter(Boolean);
+
+        const skills = collect('[data-qa="skills-element"]');
+        const languages = collect('[data-qa="resume-block-language"] li, [data-qa="resume-block-language"] .bloko-tag');
+        const about = text(qs('[data-qa="resume-block-about"]'));
+        const education = collect('[data-qa="resume-block-education-organization"], [data-qa="resume-block-education"] .bloko-text');
+
+        const parts = [];
+        if (position) parts.push(`Целевая роль: ${position}`);
+        if (salary) parts.push(`Зарплатные ожидания: ${salary}`);
+        if (about) parts.push(`О себе: ${about}`);
+        if (experience.length) parts.push(`Опыт работы:\n${experience.map(x => `- ${x}`).join('\n')}`);
+        if (skills.length) parts.push(`Навыки: ${skills.join(', ')}`);
+        if (languages.length) parts.push(`Языки: ${languages.join(', ')}`);
+        if (education.length) parts.push(`Образование: ${education.join('; ')}`);
+
+        let profile = parts.join('\n\n');
+        if (!position || profile.length < 100) {
+            const fallback = collect('[data-qa="resume"], main, .resume-block__main');
+            if (fallback.length) {
+                profile = `Кандидат: профиль загружен из резюме.\n\n${fallback.join('\n').slice(0, 6000)}`;
+            } else {
+                throw new Error('Не удалось распознать резюме. Убедитесь, что вы открыли страницу своего резюме.');
+            }
+        }
+
+        return `${profile}\n\nЗапрещено придумывать опыт, технологии, обязанности, достижения и цифры.`;
+    }
+
+    function handleProfileButton() {
+        if (isResumePage()) {
+            try {
+                const profile = extractResumeProfile();
+                GM_setValue(CONFIG.storage.profile, profile);
+                notify('Профиль из резюме сохранён и будет использоваться при анализе.');
+            } catch (error) {
+                notify(error.message, true);
+            }
+            return;
+        }
+
+        if (confirm('Сбросить сохранённый профиль из резюме и вернуться к шаблонному?')) {
+            GM_setValue(CONFIG.storage.profile, '');
+            qs('#hh1-ai-profile-btn').textContent = 'Профиль: шаблон';
+            notify('Используется шаблонный профиль.');
+        }
+    }
+
     function cleanJson(text) {
         return String(text || '').trim().replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/, '');
     }
@@ -361,7 +431,7 @@ Seopa Ltd:
                         content: JSON.stringify({
                             vacancy: { ...vacancy, description: vacancy.description.slice(0, CONFIG.maxDescriptionChars) },
                             detectedRedFlags: flags,
-                            candidateProfile: PROFILE
+                            candidateProfile: getProfile()
                         })
                     }
                 ],
@@ -527,6 +597,7 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
                 <button id="hh1-ai-toggle-hidden" type="button">Показать скрытые</button>
             ` : ''}
             <button id="hh1-ai-history-btn" type="button">История</button>
+            <button id="hh1-ai-profile-btn" type="button"></button>
             <button id="hh1-ai-key-btn" type="button">API-ключ</button>
         `;
         document.body.appendChild(toolbar);
@@ -534,6 +605,13 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
         qs('#hh1-ai-toggle-hidden')?.addEventListener('click', toggleHiddenCards);
         qs('#hh1-ai-history-btn').addEventListener('click', showHistory);
         qs('#hh1-ai-key-btn').addEventListener('click', configureApiKey);
+        const profileBtn = qs('#hh1-ai-profile-btn');
+        profileBtn.textContent = isResumePage()
+            ? 'Профиль из резюме'
+            : GM_getValue(CONFIG.storage.profile, '')
+                ? 'Профиль: резюме'
+                : 'Профиль: шаблон';
+        profileBtn.addEventListener('click', handleProfileButton);
     }
 
     function getSearchCards() {
