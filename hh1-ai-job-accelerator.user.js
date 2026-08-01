@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HH1 AI Job Accelerator
 // @namespace    mikail.hh1.ai
-// @version      2.0.2
+// @version      2.0.3
 // @description  AI-оценка вакансий, фильтрация, персональные письма, быстрый отклик, история и красные флаги
 // @match        https://hh1.az/*
 // @grant        GM_xmlhttpRequest
@@ -314,13 +314,24 @@ Seopa Ltd:
                     }
                 ],
                 temperature: 0.15,
-                max_tokens: mode === 'card' ? 650 : 1800,
+                thinking: { type: 'disabled' },
+                max_tokens: mode === 'card' ? 1200 : 2400,
                 stream: false
             })
         });
 
-        const content = body?.choices?.[0]?.message?.content;
-        if (!content) throw new Error('Модель вернула пустой ответ');
+        const choice = body?.choices?.[0];
+        const rawContent = choice?.message?.content;
+        const content = typeof rawContent === 'string'
+            ? rawContent
+            : Array.isArray(rawContent)
+                ? rawContent.map(part => part?.text || part?.content || '').join('')
+                : '';
+
+        if (!content.trim()) {
+            const finishReason = choice?.finish_reason ? ` Причина завершения: ${choice.finish_reason}.` : '';
+            throw new Error(`Модель не вернула финальный JSON-ответ.${finishReason} Повторите анализ.`);
+        }
 
         const result = JSON.parse(cleanJson(content));
         result.template = template;
