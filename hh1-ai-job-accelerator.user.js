@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HH1 AI Job Accelerator
 // @namespace    mikail.hh1.ai
-// @version      2.2.0
+// @version      2.3.0
 // @description  AI-оценка вакансий, фильтрация, персональные письма, быстрый отклик, история и красные флаги
 // @match        https://*.hh1.az/*
 // @grant        GM_xmlhttpRequest
@@ -111,6 +111,10 @@ Seopa Ltd:
 
     function isResumePage() {
         return /^\/resume\/[\w-]+/.test(location.pathname);
+    }
+
+    function isConversationPage() {
+        return /^\/applicant\/conversations\/\d+/.test(location.pathname);
     }
 
     function getSettings() {
@@ -466,6 +470,22 @@ Seopa Ltd:
         return result;
     }
 
+    function buildChatSystemPrompt() {
+        return `
+Ты отвечаешь в чате на hh1.az от имени кандидата Микаила Гусейнова, Senior PHP/Laravel backend-разработчика.
+Прочитай историю переписки и сформулируй ответ работодателю.
+Правила:
+- 2-4 предложения, максимум 60 слов;
+- только текст, без markdown, списков и форматирования;
+- отвечай по существу последнего вопроса собеседника;
+- вежливо, уверенно, без воды;
+- не выдумывай факты, не указанные в профиле;
+- не упоминай телефон, email и ссылки;
+- не сообщай, что ты ИИ.
+Верни только сам текст ответа.
+`;
+    }
+
     function buildSystemPrompt(mode, template) {
         const base = `
 Ты оцениваешь вакансии для конкретного Senior PHP/Laravel backend-разработчика.
@@ -596,6 +616,9 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
                 <button id="hh1-ai-scan" class="primary" type="button">AI: оценить вакансии</button>
                 <button id="hh1-ai-toggle-hidden" type="button">Показать скрытые</button>
             ` : ''}
+            ${isConversationPage() ? `
+                <button id="hh1-ai-chat-reply" class="primary" type="button">AI: ответить</button>
+            ` : ''}
             <button id="hh1-ai-history-btn" type="button">История</button>
             <button id="hh1-ai-profile-btn" type="button"></button>
             <button id="hh1-ai-key-btn" type="button">API-ключ</button>
@@ -603,6 +626,7 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
         document.body.appendChild(toolbar);
         qs('#hh1-ai-scan')?.addEventListener('click', scanSearchPage);
         qs('#hh1-ai-toggle-hidden')?.addEventListener('click', toggleHiddenCards);
+        qs('#hh1-ai-chat-reply')?.addEventListener('click', replyInChat);
         qs('#hh1-ai-history-btn').addEventListener('click', showHistory);
         qs('#hh1-ai-key-btn').addEventListener('click', configureApiKey);
         const profileBtn = qs('#hh1-ai-profile-btn');
@@ -933,6 +957,78 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
         element.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
+    function collectChatMessages() {
+        const selector = '[data-qa*="message"], [class*="chat-message"]';
+        const nodes = qsa(selector).filter(node => !qsa(selector, node).length);
+        const messages = nodes
+            .map(el => (el.textContent || '').replace(/\s+/g, ' ').trim())
+            .filter(text => text.length > 1);
+        return messages.slice(-30);
+    }
+
+    function findChatInput() {
+        return qs('[data-qa="chat-input"], form textarea, textarea, [contenteditable="true"], .chat-message-input');
+    }
+
+    function setChatInputValue(input, value) {
+        if (input.isContentEditable) {
+            input.textContent = value;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            input.dispatchEvent(new Event('change', { bubbles: true }));
+            return;
+        }
+        setNativeValue(input, value);
+    }
+
+    async function replyInChat() {
+        const history = collectChatMessages();
+        if (!history.length) {
+            notify('Сообщения в чате не найдены', true);
+            return;
+        }
+
+        notify('Готовлю короткий ответ…');
+        try {
+            const body = await apiRequest({
+                method: 'POST',
+                url: CONFIG.apiUrl,
+                headers: {
+                    Authorization: `Bearer ${getApiKey()}`,
+                    'Content-Type': 'application/json'
+                },
+                service: 'OpenCode Go',
+                data: JSON.stringify({
+                    model: CONFIG.model,
+                    messages: [
+                        { role: 'system', content: buildChatSystemPrompt() },
+                        { role: 'user', content: JSON.stringify({ chatHistory: history, candidateProfile: getProfile() }) }
+                    ],
+                    temperature: 0.3,
+                    thinking: { type: 'disabled' },
+                    max_tokens: 300,
+                    stream: false
+                })
+            });
+
+            const content = typeof body?.choices?.[0]?.message?.content === 'string'
+                ? body.choices[0].message.content
+                : '';
+            if (!content.trim()) throw new Error('Модель не вернула ответ');
+
+            const input = findChatInput();
+            if (!input) {
+                await navigator.clipboard.writeText(content.trim());
+                notify('Поле ввода не найдено. Ответ скопирован.', true);
+                return;
+            }
+            setChatInputValue(input, content.trim());
+            input.focus();
+            notify('Короткий ответ вставлен в чат. Проверьте и отправьте.');
+        } catch (error) {
+            notify(`Ошибка: ${error.message}`, true);
+        }
+    }
+
     async function copyLetter() {
         const value = qs('#hh1-ai-letter')?.value?.trim();
         if (!value) return;
@@ -1112,6 +1208,10 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
             if (key === 's' && isSearchPage()) {
                 event.preventDefault();
                 scanSearchPage();
+            }
+            if (key === 'a' && isConversationPage()) {
+                event.preventDefault();
+                replyInChat();
             }
         });
     }
