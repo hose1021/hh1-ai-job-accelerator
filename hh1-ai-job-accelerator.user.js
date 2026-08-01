@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         HH1 AI Job Accelerator
 // @namespace    mikail.hh1.ai
-// @version      2.1.0
+// @version      2.1.1
 // @description  AI-оценка вакансий, фильтрация, персональные письма, быстрый отклик, история и красные флаги
-// @match        https://hh1.az/*
+// @match        https://*.hh1.az/*
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @connect      opencode.ai
 // @connect      api.hh.ru
+// @connect      baku.hh1.az
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -227,14 +228,18 @@ Seopa Ltd:
         }
     }
 
+    function siteBase() {
+        return location.origin;
+    }
+
     async function fetchVacancyFromPage(id) {
         const html = await apiRequest({
-            url: `https://hh1.az/vacancy/${id}`,
+            url: `${siteBase()}/vacancy/${id}`,
             headers: { Accept: 'text/html' },
             service: 'hh1.az'
         });
         const root = new DOMParser().parseFromString(String(html), 'text/html');
-        const vacancy = extractVacancyFromRoot(root, id, `https://hh1.az/vacancy/${id}`);
+        const vacancy = extractVacancyFromRoot(root, id, `${siteBase()}/vacancy/${id}`);
         if (!vacancy.title || !vacancy.description) {
             throw new Error('страница не содержит название или описание вакансии');
         }
@@ -250,7 +255,7 @@ Seopa Ltd:
     function normalizeApiVacancy(vacancy) {
         return {
             id: String(vacancy.id),
-            url: vacancy.alternate_url || `https://hh1.az/vacancy/${vacancy.id}`,
+            url: vacancy.alternate_url || `${siteBase()}/vacancy/${vacancy.id}`,
             title: vacancy.name || '',
             company: vacancy.employer?.name || '',
             area: vacancy.area?.name || '',
@@ -880,7 +885,7 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
                     ${records.map(record => `
                         <tr>
                             <td>${formatDate(record.updatedAt)}</td>
-                            <td><a href="${escapeHtml(record.vacancy?.url || `https://hh1.az/vacancy/${record.vacancyId}`)}" target="_blank">${escapeHtml(record.vacancy?.title || record.vacancyId)}</a></td>
+                            <td><a href="${escapeHtml(record.vacancy?.url || `${siteBase()}/vacancy/${record.vacancyId}`)}" target="_blank">${escapeHtml(record.vacancy?.title || record.vacancyId)}</a></td>
                             <td>${escapeHtml(record.vacancy?.company || '')}</td>
                             <td>${record.analysis?.score ?? ''}</td>
                             <td>${decisionLabel(record.analysis?.decision)}</td>
