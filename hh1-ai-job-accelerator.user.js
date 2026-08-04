@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HH1 AI Job Accelerator
 // @namespace    mikail.hh1.ai
-// @version      2.4.0
+// @version      2.5.0
 // @description  AI-оценка вакансий, фильтрация, персональные письма, быстрый отклик, история и красные флаги
 // @match        https://*.hh1.az/*
 // @grant        GM_xmlhttpRequest
@@ -28,7 +28,8 @@
             apiKey: 'hh1_ai_api_key',
             records: 'hh1_ai_records',
             settings: 'hh1_ai_settings',
-            profile: 'hh1_ai_profile'
+            profile: 'hh1_ai_profile',
+            resumeDraft: 'hh1_ai_resume_draft'
         }
     };
 
@@ -564,6 +565,7 @@ Seopa Ltd:
             } catch (parseError) {
                 throw new Error('Модель вернула невалидный JSON. Повторите анализ.');
             }
+            GM_setValue(CONFIG.storage.resumeDraft, result);
             showResumeImprovement(result);
         } catch (error) {
             notify(`Ошибка: ${error.message}`, true);
@@ -603,6 +605,7 @@ Seopa Ltd:
             <textarea id="hh1-ai-resume-text" class="hh1-ai-letter">${escapeHtml(improvedText)}</textarea>
             <div class="hh1-ai-actions">
                 <button id="hh1-ai-resume-copy" class="hh1-ai-btn primary" type="button">Копировать</button>
+                <button id="hh1-ai-resume-apply" class="hh1-ai-btn primary" type="button">Заполнить редактор</button>
             </div>
         `;
         document.body.appendChild(container);
@@ -611,6 +614,116 @@ Seopa Ltd:
             await navigator.clipboard.writeText(qs('#hh1-ai-resume-text').value);
             notify('Улучшенные формулировки скопированы.');
         });
+        qs('#hh1-ai-resume-apply').addEventListener('click', () => startResumeAutofill(result));
+    }
+
+    let resumeAutofillObserver;
+    const autofilledResumeControls = new WeakSet();
+
+    function isVisible(element) {
+        return element && element.getClientRects().length > 0 && getComputedStyle(element).visibility !== 'hidden';
+    }
+
+    function resumeControls() {
+        return qsa('input:not([type="hidden"]):not([type="file"]), textarea, [contenteditable="true"]')
+            .filter(isVisible);
+    }
+
+    function controlDescriptor(control) {
+        const label = control.id ? qs(`label[for="${CSS.escape(control.id)}"]`) : null;
+        const own = [
+            control.name,
+            control.id,
+            control.getAttribute('data-qa'),
+            control.getAttribute('placeholder'),
+            control.getAttribute('aria-label'),
+            label?.textContent,
+            control.closest('label')?.textContent
+        ].filter(Boolean).join(' ');
+        const context = control.closest('[role="dialog"], form, [data-qa*="experience"], section')?.textContent || '';
+        return `${own} ${context.slice(0, 500)}`.replace(/\s+/g, ' ').toLowerCase();
+    }
+
+    function findResumeControl(pattern, used) {
+        return resumeControls().find(control =>
+            !used.has(control)
+            && !autofilledResumeControls.has(control)
+            && pattern.test(controlDescriptor(control))
+        );
+    }
+
+    function fillResumeControl(control, value, used) {
+        if (!control || !value) return false;
+        setNativeValue(control, value);
+        used.add(control);
+        autofilledResumeControls.add(control);
+        return true;
+    }
+
+    function fillOpenResumeEditor(draft) {
+        const used = new Set();
+        let filled = 0;
+
+        const title = findResumeControl(/resume.{0,30}(title|position)|desired.{0,20}position|должност|желаем.{0,20}позици|названи.{0,20}резюме/i, used);
+        if (fillResumeControl(title, draft.recommendedTitle, used)) filled++;
+
+        const about = findResumeControl(/resume.{0,30}(about|summary)|about.{0,20}(me|candidate)|о себе|обо мне/i, used);
+        if (fillResumeControl(about, draft.about, used)) filled++;
+
+        const skills = findResumeControl(/key.{0,15}skills|resume.{0,20}skills|ключев.{0,20}навык|навык/i, used);
+        if (fillResumeControl(skills, Array.isArray(draft.skills) ? draft.skills.join(', ') : '', used)) filled++;
+
+        const experience = Array.isArray(draft.experience) ? draft.experience : [];
+        experience.forEach(item => {
+            const identity = [item.company, item.position].filter(Boolean)
+                .map(value => String(value).toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+                .join('|');
+            if (!identity || !item.description) return;
+            const description = findResumeControl(new RegExp(`(${identity}).{0,500}(description|обязан|опыт)|description.{0,500}(${identity})`, 'i'), used);
+            if (fillResumeControl(description, item.description, used)) filled++;
+        });
+
+        return filled;
+    }
+
+    function findResumeEditTrigger() {
+        return qsa('a[href*="resume"], button, [role="button"]').find(element => {
+            if (!isVisible(element)) return false;
+            const text = `${element.textContent || ''} ${element.getAttribute('data-qa') || ''}`
+                .replace(/\s+/g, ' ')
+                .trim();
+            return /^(редактировать резюме|изменить резюме|edit resume)$/i.test(text);
+        });
+    }
+
+    function startResumeAutofill(draft = GM_getValue(CONFIG.storage.resumeDraft, null)) {
+        if (!draft) {
+            notify('Сначала выполните AI-анализ резюме.', true);
+            return;
+        }
+
+        GM_setValue(CONFIG.storage.resumeDraft, draft);
+        resumeAutofillObserver?.disconnect();
+        const fillNewControls = debounce(() => {
+            const filled = fillOpenResumeEditor(draft);
+            if (filled) notify(`Заполнено полей: ${filled}. Проверьте данные перед сохранением.`);
+        }, 150);
+        resumeAutofillObserver = new MutationObserver(fillNewControls);
+        resumeAutofillObserver.observe(document.body, { childList: true, subtree: true });
+        const observer = resumeAutofillObserver;
+        setTimeout(() => {
+            if (resumeAutofillObserver === observer) observer.disconnect();
+        }, 10 * 60 * 1000);
+
+        const filled = fillOpenResumeEditor(draft);
+        if (filled) {
+            notify(`Заполнено полей: ${filled}. Проверьте данные перед сохранением.`);
+            return;
+        }
+
+        const editTrigger = findResumeEditTrigger();
+        if (editTrigger) editTrigger.click();
+        notify('Автозаполнение включено. Скрипт заполнит поля редактора при их появлении.');
     }
 
     function buildSystemPrompt(mode, template) {
@@ -1084,9 +1197,16 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
     }
 
     function setNativeValue(element, value) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-        if (setter) setter.call(element, value);
-        else element.value = value;
+        if (element.isContentEditable) {
+            element.textContent = value;
+        } else {
+            const prototype = element instanceof HTMLInputElement
+                ? HTMLInputElement.prototype
+                : HTMLTextAreaElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+            if (setter) setter.call(element, value);
+            else element.value = value;
+        }
         element.dispatchEvent(new Event('input', { bubbles: true }));
         element.dispatchEvent(new Event('change', { bubbles: true }));
     }
