@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         HH1 AI Job Accelerator
 // @namespace    mikail.hh1.ai
-// @version      2.3.1
+// @version      2.4.0
 // @description  AI-оценка вакансий, фильтрация, персональные письма, быстрый отклик, история и красные флаги
 // @match        https://*.hh1.az/*
 // @grant        GM_xmlhttpRequest
@@ -486,6 +486,133 @@ Seopa Ltd:
 `;
     }
 
+    function buildResumeImprovementPrompt() {
+        return `
+Ты Senior Tech Recruiter и карьерный редактор резюме для международных IT-компаний.
+Улучши резюме кандидата под Senior Software Engineer / Senior PHP Laravel Backend Developer.
+
+Правила:
+- используй только факты из исходного резюме;
+- не придумывай технологии, достижения, цифры, обязанности и уровень языка;
+- усиливай формулировки через результат, масштаб, надёжность, производительность и архитектуру, только если это подтверждено исходным текстом;
+- убирай общие фразы, повторы и нерелевантные детали;
+- используй ATS-ключевые слова естественно;
+- пиши на русском, кратко и профессионально;
+- если для сильной формулировки не хватает измеримого факта, добавь его в missingFacts как вопрос кандидату, но не вставляй в итоговый текст.
+
+Верни только валидный JSON без Markdown:
+{
+  "score": 0,
+  "criticalIssues": ["Проблема"],
+  "recommendedTitle": "Заголовок резюме",
+  "about": "Улучшенный блок О себе",
+  "skills": ["Навык"],
+  "experience": [
+    {
+      "company": "Компания",
+      "position": "Должность",
+      "description": "Улучшенное описание опыта"
+    }
+  ],
+  "missingFacts": ["Короткий вопрос кандидату"],
+  "priorities": ["Что исправить в первую очередь"]
+}
+`;
+    }
+
+    async function improveResume() {
+        const button = qs('#hh1-ai-improve-resume');
+        if (button?.disabled) return;
+
+        button.disabled = true;
+        button.textContent = 'AI анализирует…';
+        try {
+            const profile = extractResumeProfile();
+            GM_setValue(CONFIG.storage.profile, profile);
+            const body = await apiRequest({
+                method: 'POST',
+                url: CONFIG.apiUrl,
+                headers: {
+                    Authorization: `Bearer ${getApiKey()}`,
+                    'Content-Type': 'application/json'
+                },
+                service: 'OpenCode Go',
+                data: JSON.stringify({
+                    model: CONFIG.model,
+                    messages: [
+                        { role: 'system', content: buildResumeImprovementPrompt() },
+                        { role: 'user', content: profile }
+                    ],
+                    temperature: 0.2,
+                    thinking: { type: 'disabled' },
+                    max_tokens: 3200,
+                    stream: false
+                })
+            });
+
+            const rawContent = body?.choices?.[0]?.message?.content;
+            const content = typeof rawContent === 'string'
+                ? rawContent
+                : Array.isArray(rawContent)
+                    ? rawContent.map(part => part?.text || part?.content || '').join('')
+                    : '';
+            if (!content.trim()) throw new Error('Модель не вернула рекомендации');
+
+            let result;
+            try {
+                result = JSON.parse(cleanJson(content));
+            } catch (parseError) {
+                throw new Error('Модель вернула невалидный JSON. Повторите анализ.');
+            }
+            showResumeImprovement(result);
+        } catch (error) {
+            notify(`Ошибка: ${error.message}`, true);
+        } finally {
+            button.disabled = false;
+            button.textContent = 'AI: улучшить резюме';
+        }
+    }
+
+    function showResumeImprovement(result) {
+        qs('#hh1-ai-resume-review')?.remove();
+        const experience = Array.isArray(result.experience) ? result.experience : [];
+        const improvedText = [
+            result.recommendedTitle ? `ЗАГОЛОВОК\n${result.recommendedTitle}` : '',
+            result.about ? `О СЕБЕ\n${result.about}` : '',
+            result.skills?.length ? `НАВЫКИ\n${result.skills.join(', ')}` : '',
+            ...experience.map(item => [
+                [item.company, item.position].filter(Boolean).join(' — '),
+                item.description || ''
+            ].filter(Boolean).join('\n'))
+        ].filter(Boolean).join('\n\n');
+
+        const container = document.createElement('section');
+        container.id = 'hh1-ai-resume-review';
+        container.innerHTML = `
+            <div class="hh1-ai-row">
+                <h2>Улучшение резюме · ${Number(result.score) || 0}/100</h2>
+                <button id="hh1-ai-resume-close" class="hh1-ai-btn" type="button">Закрыть</button>
+            </div>
+            <h3>Критические проблемы</h3>
+            <ul class="hh1-ai-list">${(result.criticalIssues || []).map(item => `<li>${escapeHtml(item)}</li>`).join('') || '<li>Не обнаружено</li>'}</ul>
+            <h3>Приоритеты</h3>
+            <ul class="hh1-ai-list">${(result.priorities || []).map(item => `<li>${escapeHtml(item)}</li>`).join('') || '<li>Не обнаружено</li>'}</ul>
+            <h3>Уточнить перед публикацией</h3>
+            <ul class="hh1-ai-list">${(result.missingFacts || []).map(item => `<li>${escapeHtml(item)}</li>`).join('') || '<li>Дополнительные факты не требуются</li>'}</ul>
+            <label for="hh1-ai-resume-text"><strong>Готовые формулировки</strong></label>
+            <textarea id="hh1-ai-resume-text" class="hh1-ai-letter">${escapeHtml(improvedText)}</textarea>
+            <div class="hh1-ai-actions">
+                <button id="hh1-ai-resume-copy" class="hh1-ai-btn primary" type="button">Копировать</button>
+            </div>
+        `;
+        document.body.appendChild(container);
+        qs('#hh1-ai-resume-close').addEventListener('click', () => container.remove());
+        qs('#hh1-ai-resume-copy').addEventListener('click', async () => {
+            await navigator.clipboard.writeText(qs('#hh1-ai-resume-text').value);
+            notify('Улучшенные формулировки скопированы.');
+        });
+    }
+
     function buildSystemPrompt(mode, template) {
         const base = `
 Ты оцениваешь вакансии для конкретного Senior PHP/Laravel backend-разработчика.
@@ -600,6 +727,9 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
 .hh1-ai-list {padding-left:20px}
 .hh1-ai-letter {width:100%;min-height:260px;padding:10px;border:1px solid #c7ccd1;border-radius:8px;resize:vertical;font:14px/1.45 Arial,sans-serif}
 #hh1-ai-history {position:fixed;inset:5vh 5vw;z-index:2147483647;overflow:auto;padding:18px;border-radius:14px;background:#fff;box-shadow:0 20px 70px rgba(0,0,0,.35);font:14px Arial,sans-serif}
+#hh1-ai-resume-review {position:fixed;inset:4vh 10vw;z-index:2147483647;overflow:auto;padding:20px;border-radius:14px;background:#fff;box-shadow:0 20px 70px rgba(0,0,0,.35);font:14px/1.45 Arial,sans-serif;color:#171717}
+#hh1-ai-resume-review * {box-sizing:border-box}
+#hh1-ai-resume-review .hh1-ai-letter {min-height:360px}
 #hh1-ai-history table {width:100%;border-collapse:collapse}
 #hh1-ai-history th,#hh1-ai-history td {padding:8px;border-bottom:1px solid #ddd;text-align:left}
 #hh1-ai-history .close {position:sticky;top:0;float:right}
@@ -619,6 +749,9 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
             ${isConversationPage() ? `
                 <button id="hh1-ai-chat-reply" class="primary" type="button">AI: ответить</button>
             ` : ''}
+            ${isResumePage() ? `
+                <button id="hh1-ai-improve-resume" class="primary" type="button">AI: улучшить резюме</button>
+            ` : ''}
             <button id="hh1-ai-history-btn" type="button">История</button>
             <button id="hh1-ai-profile-btn" type="button"></button>
             <button id="hh1-ai-key-btn" type="button">API-ключ</button>
@@ -627,6 +760,7 @@ laravel — PHP 8+, Laravel, REST API, SQL, Docker.
         qs('#hh1-ai-scan')?.addEventListener('click', scanSearchPage);
         qs('#hh1-ai-toggle-hidden')?.addEventListener('click', toggleHiddenCards);
         qs('#hh1-ai-chat-reply')?.addEventListener('click', replyInChat);
+        qs('#hh1-ai-improve-resume')?.addEventListener('click', improveResume);
         qs('#hh1-ai-history-btn').addEventListener('click', showHistory);
         qs('#hh1-ai-key-btn').addEventListener('click', configureApiKey);
         const profileBtn = qs('#hh1-ai-profile-btn');
